@@ -646,7 +646,7 @@ namespace KeepAliveHD.Forms
         private static List<string> FindReadableFiles( string rootPath, int maxCandidates, int maxDirectoriesToScan )
         {
             var results = new List<string>( maxCandidates );
-            var fileOptions = new EnumerationOptions
+            var fileOptions = new System.IO.EnumerationOptions
             {
                 IgnoreInaccessible = true,
                 AttributesToSkip = FileAttributes.System | FileAttributes.ReparsePoint
@@ -658,7 +658,7 @@ namespace KeepAliveHD.Forms
                 return results;
 
             var queue = new Queue<string>();
-            var dirOptions = new EnumerationOptions
+            var dirOptions = new System.IO.EnumerationOptions
             {
                 IgnoreInaccessible = true,
                 AttributesToSkip = FileAttributes.System | FileAttributes.ReparsePoint
@@ -704,7 +704,7 @@ namespace KeepAliveHD.Forms
             return results;
         }
 
-        private static void CollectNonEmptyFiles( string directory, EnumerationOptions options, List<string> results, int maxCandidates )
+        private static void CollectNonEmptyFiles( string directory, System.IO.EnumerationOptions options, List<string> results, int maxCandidates )
         {
             try
             {
