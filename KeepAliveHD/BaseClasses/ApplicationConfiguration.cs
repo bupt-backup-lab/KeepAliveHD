@@ -58,9 +58,11 @@ namespace KeepAliveHD.BaseClasses
 
         #region Members
 
+        private static readonly object _syncLock = new object();
+
         private static Settings _settings = new Settings();
 
-        private static string SettingsDirectory;
+        private static string SettingsDirectory = Path.Combine( Environment.GetFolderPath( Environment.SpecialFolder.ApplicationData ), "KeepAliveHD" );
 
         private const string SettingsFileName = "Settings.xml";
 
@@ -89,47 +91,55 @@ namespace KeepAliveHD.BaseClasses
 
         public static void Load()
         {
-            if ( !Directory.Exists( SettingsDirectory ) )
+            lock ( _syncLock )
             {
-                Directory.CreateDirectory( SettingsDirectory );
+                if ( !Directory.Exists( SettingsDirectory ) )
+                {
+                    Directory.CreateDirectory( SettingsDirectory );
+                }
+
+                string settingsPath = Path.Combine( SettingsDirectory, SettingsFileName );
+
+                if ( !File.Exists( settingsPath ) )
+                {
+                    Save();
+                }
+
+                XmlSerializer serializer = new XmlSerializer( typeof( Settings ) );
+                using ( StreamReader reader = new StreamReader( settingsPath, Encoding.UTF8 ) )
+                {
+                    _settings = (Settings)serializer.Deserialize( reader );
+                }
+
+                if ( _settings == null )
+                    _settings = new Settings();
+
+                if ( _settings.Sections == null )
+                    _settings.Sections = new List<SettingSections>();
+
+                foreach ( var section in _settings.Sections.Where( x => x != null && x.Items == null ) )
+                    section.Items = new List<SettingSectionItem>();
             }
-
-            if ( !File.Exists( Path.Combine( SettingsDirectory, SettingsFileName ) ) )
-            {
-                Save();
-            }
-
-            XmlSerializer serializer = new XmlSerializer( typeof( Settings ) );
-            using ( StreamReader reader = new StreamReader( Path.Combine( SettingsDirectory, SettingsFileName ), Encoding.UTF8 ) )
-            {
-                _settings = (Settings)serializer.Deserialize( reader );
-            }
-
-            if ( _settings == null )
-                _settings = new Settings();
-
-            if ( _settings.Sections == null )
-                _settings.Sections = new List<SettingSections>();
-
-            foreach ( var section in _settings.Sections.Where( x => x != null && x.Items == null ) )
-                section.Items = new List<SettingSectionItem>();
         }
 
         public static void Save()
         {
-            if ( !Directory.Exists( SettingsDirectory ) )
-                Directory.CreateDirectory( SettingsDirectory );
-
-            if ( _settings == null )
-                _settings = new Settings();
-
-            if ( _settings.Sections == null )
-                _settings.Sections = new List<SettingSections>();
-
-            XmlSerializer serializer = new XmlSerializer( typeof( Settings ) );
-            using ( StreamWriter writer = new StreamWriter( Path.Combine( SettingsDirectory, SettingsFileName ) ) )
+            lock ( _syncLock )
             {
-                serializer.Serialize( writer, _settings );
+                if ( !Directory.Exists( SettingsDirectory ) )
+                    Directory.CreateDirectory( SettingsDirectory );
+
+                if ( _settings == null )
+                    _settings = new Settings();
+
+                if ( _settings.Sections == null )
+                    _settings.Sections = new List<SettingSections>();
+
+                XmlSerializer serializer = new XmlSerializer( typeof( Settings ) );
+                using ( StreamWriter writer = new StreamWriter( Path.Combine( SettingsDirectory, SettingsFileName ) ) )
+                {
+                    serializer.Serialize( writer, _settings );
+                }
             }
         }
 
@@ -145,17 +155,34 @@ namespace KeepAliveHD.BaseClasses
 
         private static void SetValue( string sectionName, string key, string value )
         {
-            if ( _settings == null )
-                _settings = new Settings();
-
-            if ( _settings.Sections == null )
-                _settings.Sections = new List<SettingSections>();
-
-            SettingSectionItem item = ( from s in _settings.Sections from i in s.Items where s.Name == sectionName && i.Key == key select i ).SingleOrDefault();
-
-            if ( item != null )
+            lock ( _syncLock )
             {
-                item.Value = value == null ? string.Empty : value;
+                if ( _settings == null )
+                    _settings = new Settings();
+
+                if ( _settings.Sections == null )
+                    _settings.Sections = new List<SettingSections>();
+
+                SettingSections section = _settings.Sections.FirstOrDefault( s => s != null && s.Name == sectionName );
+
+                if ( section == null )
+                {
+                    section = new SettingSections() { Name = sectionName, Items = new List<SettingSectionItem>() };
+                    _settings.Sections.Add( section );
+                }
+
+                if ( section.Items == null )
+                    section.Items = new List<SettingSectionItem>();
+
+                SettingSectionItem item = section.Items.FirstOrDefault( i => i != null && i.Key == key );
+
+                if ( item == null )
+                {
+                    item = new SettingSectionItem() { Key = key };
+                    section.Items.Add( item );
+                }
+
+                item.Value = value ?? string.Empty;
 
                 if ( !SuppressSaving )
                     Save();
@@ -164,40 +191,46 @@ namespace KeepAliveHD.BaseClasses
 
         public static bool GetValueBool( string sectionName, string key, bool defaultValue )
         {
-            return bool.Parse( GetValue( sectionName, key, defaultValue.ToString() ) );
+            return bool.TryParse( GetValue( sectionName, key, defaultValue.ToString() ), out bool parsed ) ? parsed : defaultValue;
         }
 
         public static int GetValueInt( string sectionName, string key, int defaultValue )
         {
-            return int.Parse( GetValue( sectionName, key, defaultValue.ToString() ) );
+            return int.TryParse( GetValue( sectionName, key, defaultValue.ToString() ), out int parsed ) ? parsed : defaultValue;
         }
 
         public static string GetValue( string sectionName, string key, string defaultValue )
         {
-            SettingSectionItem item = ( from s in _settings.Sections
-                                        from i in s.Items
-                                        where
-                                        s.Name == sectionName
-                                        &&
-                                        i.Key == key
-                                        select
-                                        i ).SingleOrDefault();
-
-            if ( item == null )
+            lock ( _syncLock )
             {
-                SettingSections section = ( from s in _settings.Sections where s.Name == sectionName select s ).SingleOrDefault();
+                if ( _settings == null )
+                    _settings = new Settings();
 
-                if ( section == null )
+                if ( _settings.Sections == null )
+                    _settings.Sections = new List<SettingSections>();
+
+                SettingSections section = _settings.Sections.FirstOrDefault( s => s != null && s.Name == sectionName );
+                SettingSectionItem item = section?.Items?.FirstOrDefault( i => i != null && i.Key == key );
+
+                if ( item == null )
                 {
-                    _settings.Sections.Add( section = new SettingSections() { Name = sectionName, Items = new List<SettingSectionItem>() } );
+                    if ( section == null )
+                    {
+                        section = new SettingSections() { Name = sectionName, Items = new List<SettingSectionItem>() };
+                        _settings.Sections.Add( section );
+                    }
+
+                    if ( section.Items == null )
+                        section.Items = new List<SettingSectionItem>();
+
+                    item = new SettingSectionItem() { Key = key, Value = defaultValue };
+                    section.Items.Add( item );
+
+                    Save();
                 }
 
-                section.Items.Add( item = new SettingSectionItem() { Key = key, Value = defaultValue } );
-
-                Save();
+                return item.Value;
             }
-
-            return item.Value;
         }
 
         #endregion
@@ -212,21 +245,30 @@ namespace KeepAliveHD.BaseClasses
         {
             get
             {
-                RegistryKey rkApp = Registry.CurrentUser.OpenSubKey( "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", true );
-                return rkApp.GetValue( "KeepAliveHD" ) != null;
+                using ( RegistryKey rkApp = Registry.CurrentUser.OpenSubKey( "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", false ) )
+                {
+                    return rkApp != null && rkApp.GetValue( "KeepAliveHD" ) != null;
+                }
             }
             set
             {
-                RegistryKey rkApp = Registry.CurrentUser.OpenSubKey( "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", true );
-
-                if ( value )
+                using ( RegistryKey rkApp = Registry.CurrentUser.OpenSubKey( "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", true ) )
                 {
-                    string exePath = System.Diagnostics.Process.GetCurrentProcess().MainModule?.FileName
-                                     ?? Assembly.GetExecutingAssembly().Location;
-                    rkApp.SetValue( "KeepAliveHD", exePath + " Minimize=True" );
+                    if ( rkApp == null )
+                        return;
+
+                    if ( value )
+                    {
+                        string exePath = Environment.ProcessPath
+                                         ?? System.Diagnostics.Process.GetCurrentProcess().MainModule?.FileName;
+                        if ( !string.IsNullOrEmpty( exePath ) )
+                            rkApp.SetValue( "KeepAliveHD", "\"" + exePath + "\" Minimize=True" );
+                    }
+                    else
+                    {
+                        rkApp.DeleteValue( "KeepAliveHD", false );
+                    }
                 }
-                else
-                    rkApp.DeleteValue( "KeepAliveHD", false );
             }
         }
 

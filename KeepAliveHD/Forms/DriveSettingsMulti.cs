@@ -59,7 +59,7 @@ namespace KeepAliveHD.Forms
                     int status = chkEnabled.Checked ? 1 : 0;
 
                     if ( timeInterval < 1 )
-                        throw new Exception( "Cannot have time interval less than one minute." );
+                        throw new Exception( "Time interval must be at least 1." );
 
                     foreach ( string drive in _drives )
                     {

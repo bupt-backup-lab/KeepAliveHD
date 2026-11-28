@@ -10,6 +10,7 @@ using System.Management;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using KeepAliveHD.BaseClasses;
 using Microsoft.Win32;
@@ -59,7 +60,9 @@ namespace KeepAliveHD.Forms
 
         private ManagementEventWatcher RemoveWatcher;
 
-        private Random _random = new Random( Guid.NewGuid().GetHashCode() );
+        private readonly HashSet<string> _inFlightDrives = new HashSet<string>( StringComparer.OrdinalIgnoreCase );
+
+        private bool _onlineCheckInProgress = false;
 
         private readonly Timer _countdownTimer = new Timer();
 
@@ -204,16 +207,17 @@ namespace KeepAliveHD.Forms
             {
                 timer.Value.Enabled = false;
                 timer.Value.Tick -= timer_Tick;
+                timer.Value.Dispose();
             }
 
             _timers.Clear();
         }
 
-        private void tabMain_SelectedIndexChanged( object sender, EventArgs e )
+        private async void tabMain_SelectedIndexChanged( object sender, EventArgs e )
         {
             if ( tabMain.SelectedTab == tabPageDriveInfo )
             {
-                LoadConnectedDrives();
+                await LoadConnectedDrivesAsync();
             }
         }
 
@@ -247,9 +251,9 @@ namespace KeepAliveHD.Forms
             }
         }
 
-        private void btnConnectedDriveRefresh_Click( object sender, EventArgs e )
+        private async void btnConnectedDriveRefresh_Click( object sender, EventArgs e )
         {
-            LoadConnectedDrives();
+            await LoadConnectedDrivesAsync();
         }
 
         private void lnkHomepage_LinkClicked( object sender, LinkLabelLinkClickedEventArgs e )
@@ -285,14 +289,12 @@ namespace KeepAliveHD.Forms
 
         #region Timers
 
-        private void InitialiseTimers( bool enabled )
+        private void InitialiseTimers( bool enabled, bool runImmediately = true )
         {
             var driveInfoList = Database.DatabaseManager.GetAll();
 
             foreach ( var driveInfo in driveInfoList )
             {
-                driveInfo.Connected = Directory.Exists( driveInfo.Drive );
-
                 if ( !_timers.ContainsKey( driveInfo.Drive ) )
                 {
                     _timers.Add( driveInfo.Drive, new Timer() );
@@ -305,7 +307,6 @@ namespace KeepAliveHD.Forms
 
                 switch ( driveInfo.TimeUnit )
                 {
-
                     case "s":
                         timer.Interval = driveInfo.TimeInterval * 1000;
                         break;
@@ -324,11 +325,15 @@ namespace KeepAliveHD.Forms
 
                 if ( driveEnabled )
                 {
-                    ManageDriveOperation( driveInfo );
+                    if ( runImmediately )
+                        _ = ManageDriveOperationAsync( driveInfo );
+
                     ScheduleNextRun( timer, driveInfo );
                 }
                 else
+                {
                     driveInfo.NextRunAt = null;
+                }
 
                 timer.Enabled = driveEnabled;
             }
@@ -347,74 +352,103 @@ namespace KeepAliveHD.Forms
                     Timer timer = _timers[drive];
                     timer.Enabled = false;
                     timer.Tick -= timer_Tick;
+                    timer.Dispose();
                     _timers.Remove( drive );
                 }
             }
         }
 
-        void timer_Tick( object sender, EventArgs e )
+        private async void timer_Tick( object sender, EventArgs e )
         {
-            if ( sender != null && sender is Timer )
+            if ( sender is Timer timer && timer.Tag is Database.DriveInfo driveInfo )
             {
-                Timer timer = sender as Timer;
+                ScheduleNextRun( timer, driveInfo );
+                await ManageDriveOperationAsync( driveInfo );
+            }
+        }
 
-                if ( timer.Tag != null && timer.Tag is Database.DriveInfo )
+        private async void OnlineStatusTimer_Tick( object sender, EventArgs e )
+        {
+            if ( _backgroundWorkPaused || _onlineCheckInProgress || IsDisposed )
+                return;
+
+            _onlineCheckInProgress = true;
+
+            try
+            {
+                var drives = Database.DatabaseManager.GetAll();
+                bool ignoreVolumeNames = AppConfiguration.IgnoreVolumeNames;
+                var driveSnapshots = drives.Select( d => new
                 {
-                    Database.DriveInfo driveInfo = timer.Tag as Database.DriveInfo;
+                    DriveInfo = d,
+                    DrivePath = Helpers.NormalizeDrivePath( d.Drive ),
+                    VolumeNames = d.VolumeNames != null ? new List<string>( d.VolumeNames ) : new List<string>()
+                } ).ToList();
 
-                    ManageDriveOperation( driveInfo );
+                var availabilityResults = await Task.Run( () =>
+                    driveSnapshots.Select( s => new
+                    {
+                        s.DriveInfo,
+                        IsAvailable = IsDriveAvailable( s.DrivePath, s.VolumeNames, ignoreVolumeNames )
+                    } ).ToList() );
+
+                if ( IsDisposed || _backgroundWorkPaused )
+                    return;
+
+                bool statusChanged = false;
+                var newlyAvailableDrives = new List<Database.DriveInfo>();
+
+                foreach ( var result in availabilityResults )
+                {
+                    var driveInfo = result.DriveInfo;
+                    bool isAvailable = result.IsAvailable;
+
+                    if ( isAvailable == driveInfo.Connected )
+                        continue;
+
+                    driveInfo.Connected = isAvailable;
+                    statusChanged = true;
+
+                    if ( !isAvailable )
+                        continue;
+
+                    if ( !IsDriveOperationEnabled( driveInfo ) )
+                        continue;
+
+                    if ( !_timers.ContainsKey( driveInfo.Drive ) )
+                        continue;
+
+                    Timer timer = _timers[driveInfo.Drive];
                     ScheduleNextRun( timer, driveInfo );
+                    timer.Enabled = true;
+                    newlyAvailableDrives.Add( driveInfo );
+                }
+
+                if ( statusChanged )
+                {
+                    UpdateTrayStatusIcon( this.WritingEnabled );
+                    RefreshDriveStatus();
+                }
+
+                foreach ( var driveInfo in newlyAvailableDrives )
+                {
+                    await ManageDriveOperationAsync( driveInfo );
                 }
             }
-        }
-
-        private void OnlineStatusTimer_Tick( object sender, EventArgs e )
-        {
-            if ( _backgroundWorkPaused || IsDisposed )
-                return;
-
-            bool statusChanged = false;
-
-            foreach ( var driveInfo in Database.DatabaseManager.GetAll() )
+            catch ( Exception exc )
             {
-                bool isAvailable = IsDriveAvailable( driveInfo );
-
-                if ( isAvailable == driveInfo.Connected )
-                    continue;
-
-                driveInfo.Connected = isAvailable;
-                statusChanged = true;
-
-                if ( !isAvailable )
-                    continue;
-
-                if ( !IsDriveOperationEnabled( driveInfo ) )
-                    continue;
-
-                if ( !_timers.ContainsKey( driveInfo.Drive ) )
-                    continue;
-
-                Timer timer = _timers[driveInfo.Drive];
-
-                ManageDriveOperation( driveInfo );
-                ScheduleNextRun( timer, driveInfo );
-                timer.Enabled = true;
+                LogManager.Write( "Online status check failed: {0}", exc.Message );
             }
-
-            if ( statusChanged )
+            finally
             {
-                UpdateTrayStatusIcon( this.WritingEnabled );
-                RefreshDriveStatus();
+                _onlineCheckInProgress = false;
             }
         }
 
-        private void ManageDriveOperation( Database.DriveInfo driveInfo )
+        private async Task ManageDriveOperationAsync( Database.DriveInfo driveInfo )
         {
-            if ( _backgroundWorkPaused )
+            if ( driveInfo == null || _backgroundWorkPaused || IsDisposed )
                 return;
-
-            string drivePath = Helpers.NormalizeDrivePath( driveInfo.Drive );
-            bool previousConnected = driveInfo.Connected;
 
             if ( _resumedFromSleep != null )
             {
@@ -424,8 +458,58 @@ namespace KeepAliveHD.Forms
                     return;
             }
 
-            string volumeName = string.Empty;
+            string drivePath = Helpers.NormalizeDrivePath( driveInfo.Drive );
+
+            if ( string.IsNullOrEmpty( drivePath ) || !_inFlightDrives.Add( drivePath ) )
+                return;
+
+            bool previousConnected = driveInfo.Connected;
+            string operation = driveInfo.Operation;
+            List<string> expectedVolumeNames = driveInfo.VolumeNames != null
+                ? new List<string>( driveInfo.VolumeNames )
+                : new List<string>();
             bool ignoreVolumeNames = AppConfiguration.IgnoreVolumeNames;
+            bool safeWriting = AppConfiguration.SafeWriting;
+            bool deleteTextFile = AppConfiguration.DeleteTextFile;
+
+            try
+            {
+                bool isConnected = await Task.Run( () => ExecuteDriveOperationCore(
+                    driveInfo,
+                    drivePath,
+                    operation,
+                    expectedVolumeNames,
+                    ignoreVolumeNames,
+                    safeWriting,
+                    deleteTextFile ) );
+
+                if ( IsDisposed )
+                    return;
+
+                driveInfo.Connected = isConnected;
+
+                if ( previousConnected != driveInfo.Connected )
+                {
+                    UpdateTrayStatusIcon( this.WritingEnabled );
+                    RefreshDriveStatus();
+                }
+            }
+            finally
+            {
+                _inFlightDrives.Remove( drivePath );
+            }
+        }
+
+        private bool ExecuteDriveOperationCore(
+            Database.DriveInfo driveInfo,
+            string drivePath,
+            string operation,
+            List<string> expectedVolumeNames,
+            bool ignoreVolumeNames,
+            bool safeWriting,
+            bool deleteTextFile )
+        {
+            string volumeName = string.Empty;
 
             try
             {
@@ -437,101 +521,234 @@ namespace KeepAliveHD.Forms
                 LogManager.Write( "Failed to resolve volume identity for '{0}': {1}", drivePath, exc.Message );
             }
 
-            if ( Directory.Exists( drivePath ) && ( ignoreVolumeNames == true || ( ignoreVolumeNames == false && driveInfo.VolumeNames.Contains( volumeName ) ) ) )
+            if ( !Directory.Exists( drivePath ) || ( !ignoreVolumeNames && !expectedVolumeNames.Contains( volumeName ) ) )
+                return false;
+
+            try
+            {
+                if ( operation == "r" )
+                {
+                    ReadRandomSectorFromDrive( drivePath );
+                }
+                else
+                {
+                    var fileName = Helpers.GetKeepAliveFilePath( drivePath );
+                    WriteKeepAliveFile( fileName, safeWriting );
+
+                    if ( deleteTextFile && File.Exists( fileName ) )
+                    {
+                        File.Delete( fileName );
+                    }
+                }
+            }
+            catch ( Exception exc )
+            {
+                LogDriveOperationError( driveInfo, drivePath, exc );
+            }
+
+            return true;
+        }
+
+        private static void ReadRandomSectorFromDrive( string drivePath )
+        {
+            var candidates = FindReadableFiles( drivePath, maxCandidates: 32, maxDirectoriesToScan: 128 );
+
+            if ( candidates.Count == 0 )
+            {
+                LogManager.Write( "Drive '{0}' read skipped: no readable non-empty files found.", drivePath );
+                return;
+            }
+
+            // Shuffle candidates so a single locked file does not block keep-alive reads
+            for ( int i = candidates.Count - 1; i > 0; i-- )
+            {
+                int j = Random.Shared.Next( i + 1 );
+                (candidates[i], candidates[j]) = (candidates[j], candidates[i]);
+            }
+
+            int sectorSize = Helpers.GetVolumeSectorSize( drivePath );
+            byte[] buffer = new byte[sectorSize];
+            Exception lastException = null;
+
+            foreach ( string fileName in candidates )
             {
                 try
                 {
-                    if ( driveInfo.Operation == "r" )
+                    if ( TryReadUnbufferedSector( fileName, buffer, sectorSize ) )
+                        return;
+                }
+                catch ( Exception exc ) when ( exc is IOException || exc is UnauthorizedAccessException || exc is NotSupportedException )
+                {
+                    lastException = exc;
+
+                    // Fallback for UNC shares or compressed/encrypted files where FILE_FLAG_NO_BUFFERING is unsupported
+                    try
                     {
-                        var fileNames = Directory.EnumerateFiles( drivePath, "*.*" ).Take( 5 ).ToList();
-
-                        if ( fileNames != null && fileNames.Count > 0 )
-                        {
-                            // get random file
-                            var fileName = fileNames[_random.Next( fileNames.Count )];
-
-                            if ( fileName != null )
-                            {
-                                if ( File.Exists( fileName ) )
-                                {
-                                    using ( var reader = File.OpenRead( fileName ) )
-                                    {
-                                        // make sure that file is at least on byte long
-                                        if ( reader.Length > 1 )
-                                        {
-                                            // read random byte from the file
-                                            var maxOffset = reader.Length > int.MaxValue ? int.MaxValue : (int)reader.Length;
-                                            var offset = _random.Next( maxOffset );
-
-                                            //LogManager.Write( "Read one byte at location {0} from file '{1}'", offset, fileName );
-
-                                            reader.Seek( offset, SeekOrigin.Begin );
-
-                                            var data = new byte[1];
-                                            reader.ReadExactly( data, 0, 1 );
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        driveInfo.Connected = true;
+                        if ( TryReadBufferedFallback( fileName, buffer ) )
+                            return;
                     }
-                    else
+                    catch ( Exception fallbackExc )
                     {
-                        var fileName = Helpers.GetKeepAliveFilePath( drivePath );
-                        WriteKeepAliveFile( fileName );
-
-                        driveInfo.Connected = true;
-
-                        if ( AppConfiguration.DeleteTextFile )
-                        {
-                            if ( File.Exists( fileName ) )
-                            {
-                                File.Delete( fileName );
-                            }
-                        }
+                        lastException = fallbackExc;
                     }
                 }
                 catch ( Exception exc )
                 {
-                    LogDriveOperationError( driveInfo, drivePath, exc );
+                    lastException = exc;
                 }
             }
-            else
+
+            if ( lastException != null )
+                throw lastException;
+        }
+
+        private static bool TryReadUnbufferedSector( string fileName, byte[] buffer, int sectorSize )
+        {
+            using ( var handle = File.OpenHandle(
+                fileName,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete,
+                NativeMethods.FileFlagNoBuffering ) )
             {
-                driveInfo.Connected = false;
+                long fileLength = RandomAccess.GetLength( handle );
+
+                if ( fileLength <= 0 )
+                    return false;
+
+                long sectorCount = Math.Max( 1L, fileLength / sectorSize );
+                long randomSector = Random.Shared.NextInt64( sectorCount );
+                long offset = randomSector * sectorSize;
+
+                return RandomAccess.Read( handle, buffer, offset ) > 0;
+            }
+        }
+
+        private static bool TryReadBufferedFallback( string fileName, byte[] buffer )
+        {
+            using ( var reader = new FileStream(
+                fileName,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete,
+                buffer.Length,
+                FileOptions.RandomAccess ) )
+            {
+                if ( reader.Length <= 0 )
+                    return false;
+
+                long offset = Random.Shared.NextInt64( reader.Length );
+                reader.Seek( offset, SeekOrigin.Begin );
+                return reader.Read( buffer, 0, Math.Min( buffer.Length, (int)Math.Min( int.MaxValue, reader.Length - offset ) ) ) > 0;
+            }
+        }
+
+        private static List<string> FindReadableFiles( string rootPath, int maxCandidates, int maxDirectoriesToScan )
+        {
+            var results = new List<string>( maxCandidates );
+            var fileOptions = new EnumerationOptions
+            {
+                IgnoreInaccessible = true,
+                AttributesToSkip = FileAttributes.System | FileAttributes.ReparsePoint
+            };
+
+            CollectNonEmptyFiles( rootPath, fileOptions, results, maxCandidates );
+
+            if ( results.Count > 0 )
+                return results;
+
+            var queue = new Queue<string>();
+            var dirOptions = new EnumerationOptions
+            {
+                IgnoreInaccessible = true,
+                AttributesToSkip = FileAttributes.System | FileAttributes.ReparsePoint
+            };
+
+            try
+            {
+                foreach ( string subDir in Directory.EnumerateDirectories( rootPath, "*", dirOptions ) )
+                    queue.Enqueue( subDir );
+            }
+            catch
+            {
+                return results;
             }
 
-            if ( previousConnected != driveInfo.Connected )
-                RefreshDriveStatus();
+            int scannedDirs = 0;
+
+            while ( queue.Count > 0 && scannedDirs < maxDirectoriesToScan && results.Count < maxCandidates )
+            {
+                string currentDir = queue.Dequeue();
+                scannedDirs++;
+
+                CollectNonEmptyFiles( currentDir, fileOptions, results, maxCandidates );
+
+                if ( results.Count >= maxCandidates )
+                    break;
+
+                try
+                {
+                    foreach ( string subDir in Directory.EnumerateDirectories( currentDir, "*", dirOptions ) )
+                    {
+                        if ( scannedDirs + queue.Count >= maxDirectoriesToScan )
+                            break;
+
+                        queue.Enqueue( subDir );
+                    }
+                }
+                catch
+                {
+                }
+            }
+
+            return results;
+        }
+
+        private static void CollectNonEmptyFiles( string directory, EnumerationOptions options, List<string> results, int maxCandidates )
+        {
+            try
+            {
+                foreach ( string filePath in Directory.EnumerateFiles( directory, "*", options ) )
+                {
+                    try
+                    {
+                        var info = new System.IO.FileInfo( filePath );
+                        if ( info.Length > 0 )
+                        {
+                            results.Add( filePath );
+
+                            if ( results.Count >= maxCandidates )
+                                return;
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+            catch
+            {
+            }
         }
 
         private void tmrIdle_Tick( object sender, EventArgs e )
         {
-            // Get the system uptime
-            int systemUptime = Environment.TickCount;
-            // The tick at which the last input was recorded
+            // Get the system uptime (wraps every ~49.7 days as uint)
+            uint systemUptime = unchecked((uint)Environment.TickCount);
             uint LastInputTicks = 0;
-            // The number of ticks that passed since last input
             uint IdleTicks = 0;
 
-            // Set the struct
             NativeMethods.LASTINPUTINFO LastInputInfo = new NativeMethods.LASTINPUTINFO();
             LastInputInfo.cbSize = (uint)Marshal.SizeOf( LastInputInfo );
             LastInputInfo.dwTime = 0;
 
-            // If we have a value from the function
             if ( NativeMethods.GetLastInputInfo( ref LastInputInfo ) )
             {
-                // Get the number of ticks at the point when the last activity was seen
                 LastInputTicks = LastInputInfo.dwTime;
-                // Number of idle ticks = system uptime ticks - number of ticks at last input
-                IdleTicks = (uint)systemUptime - LastInputTicks;
+                IdleTicks = unchecked(systemUptime - LastInputTicks);
             }
 
-            // divide by 1000 to transform the milliseconds to seconds and by 60 to convert to minutes
-            _idleTime = ( IdleTicks / 1000 );
+            _idleTime = IdleTicks / 1000;
 
             bool shouldPauseWriting = chkTurnOffWhenUserInactiveWriting.Checked && _disableWritingAfter > 0 && _idleTime >= _disableWritingAfter;
             bool shouldPauseReading = chkTurnOffWhenUserInactiveReading.Checked && _disableReadingAfter > 0 && _idleTime >= _disableReadingAfter;
@@ -540,10 +757,8 @@ namespace KeepAliveHD.Forms
             {
                 _userInactiveWriting = shouldPauseWriting;
                 _userInactiveReading = shouldPauseReading;
-                InitialiseTimers( this.WritingEnabled );
+                InitialiseTimers( this.WritingEnabled, runImmediately: !shouldPauseWriting || !shouldPauseReading );
             }
-
-            //this.Text = _iIdleTime.ToString();
         }
 
         #endregion
@@ -726,7 +941,7 @@ namespace KeepAliveHD.Forms
             _disableWritingAfter = (uint)( sTimeUnit == "m" ? iTimeAmount : ( iTimeAmount * 60 ) ) * 60;
 
             if ( IdleMonitoringEnabled )
-                InitialiseTimers( this.WritingEnabled );
+                InitialiseTimers( this.WritingEnabled, runImmediately: false );
         }
 
         private void cboTimeUnitWriting_SelectedIndexChanged( object sender, EventArgs e )
@@ -750,7 +965,7 @@ namespace KeepAliveHD.Forms
             _disableReadingAfter = (uint)( sTimeUnit == "m" ? iTimeAmount : ( iTimeAmount * 60 ) ) * 60;
 
             if ( IdleMonitoringEnabled )
-                InitialiseTimers( this.WritingEnabled );
+                InitialiseTimers( this.WritingEnabled, runImmediately: false );
         }
 
         private void cboTimeUnitReading_SelectedIndexChanged( object sender, EventArgs e )
@@ -868,28 +1083,34 @@ namespace KeepAliveHD.Forms
             ApplyCountdownTimerVisibility();
         }
 
-        private void LoadConnectedDrives()
+        private async Task LoadConnectedDrivesAsync()
         {
             try
             {
-                // get only the devices that are ready
-                var drives = System.IO.DriveInfo.GetDrives().Where( x => x.IsReady ).ToList();
+                var rows = await Task.Run( () =>
+                {
+                    var drives = System.IO.DriveInfo.GetDrives().Where( x => x.IsReady ).ToList();
 
-                dgConnectedDrives.DataSource = Helpers.LINQToDataTable(
-                    ( from d in drives
-                      where
-                      ( d.DriveType == DriveType.Fixed && ( d.DriveFormat == "NTFS" || d.DriveFormat == "FAT32" ) )
-                      ||
-                      ( d.DriveType == DriveType.Removable && ( d.DriveFormat == "NTFS" || d.DriveFormat == "FAT32" ) )
-                      orderby d.RootDirectory.FullName ascending
-                      select new
-                      {
-                          Drive = d.RootDirectory == null ? string.Empty : d.RootDirectory.FullName,
-                          VolumeName = d.VolumeLabel,
-                          TotalSize = d.TotalSize,
-                          FreeSpace = d.TotalFreeSpace,
-                          d.DriveType
-                      } ).ToList() );
+                    return ( from d in drives
+                             where
+                             ( d.DriveType == DriveType.Fixed || d.DriveType == DriveType.Removable )
+                             &&
+                             ( d.DriveFormat == "NTFS" || d.DriveFormat == "FAT32" || d.DriveFormat == "exFAT" )
+                             orderby d.RootDirectory.FullName ascending
+                             select new
+                             {
+                                 Drive = d.RootDirectory == null ? string.Empty : d.RootDirectory.FullName,
+                                 VolumeName = d.VolumeLabel,
+                                 TotalSize = d.TotalSize,
+                                 FreeSpace = d.TotalFreeSpace,
+                                 d.DriveType
+                             } ).ToList();
+                } );
+
+                if ( IsDisposed )
+                    return;
+
+                dgConnectedDrives.DataSource = Helpers.LINQToDataTable( rows );
             }
             catch ( Exception exc )
             {
@@ -943,7 +1164,7 @@ namespace KeepAliveHD.Forms
             }
 
             if ( IsHandleCreated )
-                InitialiseTimers( this.WritingEnabled );
+                InitialiseTimers( this.WritingEnabled, runImmediately: false );
         }
 
         private void SetEngineStatus( EngineStatus status )
@@ -1054,12 +1275,12 @@ namespace KeepAliveHD.Forms
             LoadDrives( SelectedDriveID );
         }
 
-        private void WriteKeepAliveFile( string fileName )
+        private static void WriteKeepAliveFile( string fileName, bool safeWriting )
         {
             string text = "This file was generated by KeepAliveHD application on " + DateTime.Now.ToString();
             byte[] data = Encoding.ASCII.GetBytes( text );
 
-            if ( AppConfiguration.SafeWriting )
+            if ( safeWriting )
             {
                 using ( var stream = new FileStream(
                     fileName,
@@ -1128,23 +1349,21 @@ namespace KeepAliveHD.Forms
             return !_userInactiveWriting;
         }
 
-        private bool IsDriveAvailable( Database.DriveInfo driveInfo )
+        private static bool IsDriveAvailable( string drivePath, List<string> expectedVolumeNames, bool ignoreVolumeNames )
         {
-            if ( driveInfo == null )
+            if ( string.IsNullOrEmpty( drivePath ) )
                 return false;
-
-            string drivePath = Helpers.NormalizeDrivePath( driveInfo.Drive );
 
             if ( !Directory.Exists( drivePath ) )
                 return false;
 
-            if ( AppConfiguration.IgnoreVolumeNames )
+            if ( ignoreVolumeNames )
                 return true;
 
             try
             {
                 string volumeName = Helpers.GetVolumeIdentity( drivePath );
-                return driveInfo.VolumeNames.Contains( volumeName );
+                return expectedVolumeNames != null && expectedVolumeNames.Contains( volumeName );
             }
             catch ( Exception exc )
             {
@@ -1254,7 +1473,13 @@ namespace KeepAliveHD.Forms
         /// <param name="action"></param>
         private void InvokeGUIThread( Action action )
         {
-            this.Invoke( action );
+            if ( IsDisposed || !IsHandleCreated )
+                return;
+
+            if ( InvokeRequired )
+                this.BeginInvoke( action );
+            else
+                action();
         }
 
         private void dgConnectedDrives_CellFormatting( object sender, DataGridViewCellFormattingEventArgs e )

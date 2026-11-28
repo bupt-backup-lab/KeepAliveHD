@@ -1,5 +1,6 @@
 #region Using Directives
 using System;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows.Forms;
@@ -23,6 +24,8 @@ namespace KeepAliveHD.BaseClasses
         public const int SW_SHOWNORMAL = 1;
 
         public const int SW_RESTORE = 9;
+
+        public const FileOptions FileFlagNoBuffering = (FileOptions)0x20000000;
 
         #endregion
 
@@ -86,6 +89,14 @@ namespace KeepAliveHD.BaseClasses
         // Unmanaged function from user32.dll
         [DllImport( "user32.dll" )]
         internal static extern bool GetLastInputInfo( ref LASTINPUTINFO plii );
+
+        [DllImport( "kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode )]
+        internal static extern bool GetDiskFreeSpace(
+            string lpRootPathName,
+            out uint lpSectorsPerCluster,
+            out uint lpBytesPerSector,
+            out uint lpNumberOfFreeClusters,
+            out uint lpTotalNumberOfClusters );
 
         // Struct we'll need to pass to the function
         internal struct LASTINPUTINFO

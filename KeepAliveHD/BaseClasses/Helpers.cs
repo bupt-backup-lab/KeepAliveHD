@@ -53,10 +53,14 @@ namespace KeepAliveHD.BaseClasses
 
         public static string ToFileSize( long source )
         {
-            const int byteConversion = 1024;
+            const double byteConversion = 1024;
             double bytes = Convert.ToDouble( source );
 
-            if ( bytes >= Math.Pow( byteConversion, 3 ) ) //GB Range
+            if ( bytes >= Math.Pow( byteConversion, 4 ) ) //TB Range
+            {
+                return string.Concat( Math.Round( bytes / Math.Pow( byteConversion, 4 ), 2 ), " TB" );
+            }
+            else if ( bytes >= Math.Pow( byteConversion, 3 ) ) //GB Range
             {
                 return string.Concat( Math.Round( bytes / Math.Pow( byteConversion, 3 ), 2 ), " GB" );
             }
@@ -124,6 +128,33 @@ namespace KeepAliveHD.BaseClasses
             }
 
             return NormalizeDrivePath( root );
+        }
+
+        public static int GetVolumeSectorSize( string path )
+        {
+            const int defaultSectorSize = 4096;
+
+            try
+            {
+                string normalized = NormalizeDrivePath( path );
+                string root = Path.GetPathRoot( normalized );
+
+                if ( string.IsNullOrEmpty( root ) )
+                    return defaultSectorSize;
+
+                if ( !root.EndsWith( Path.DirectorySeparatorChar ) )
+                    root += Path.DirectorySeparatorChar;
+
+                if ( NativeMethods.GetDiskFreeSpace( root, out _, out uint bytesPerSector, out _, out _ ) && bytesPerSector >= 512 )
+                {
+                    return (int)bytesPerSector;
+                }
+            }
+            catch
+            {
+            }
+
+            return defaultSectorSize;
         }
 
         public static DataTable LINQToDataTable<T>( IEnumerable<T> varlist )

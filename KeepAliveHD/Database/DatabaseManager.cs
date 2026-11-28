@@ -38,7 +38,7 @@ namespace KeepAliveHD.Database
         {
             _drives.Clear();
 
-            string sOldDrivesFilePath = Path.Combine( Path.GetDirectoryName( Assembly.GetExecutingAssembly().Location ), DrivesFileName );
+            string sOldDrivesFilePath = Path.Combine( AppContext.BaseDirectory, DrivesFileName );
 
             var drivesDirectory = Path.GetDirectoryName( DrivesFilePath );
 

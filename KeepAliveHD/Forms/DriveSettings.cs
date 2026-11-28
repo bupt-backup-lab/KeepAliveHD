@@ -79,7 +79,7 @@ namespace KeepAliveHD.Forms
                     }
 
                     if ( timeInterval < 1 )
-                        throw new Exception( "Cannot have time interval less than one minute." );
+                        throw new Exception( "Time interval must be at least 1." );
 
                     if ( _id == 0 )
                     {
