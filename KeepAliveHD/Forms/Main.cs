@@ -1,5 +1,6 @@
 #region Using Directives
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Data;
 using System.Diagnostics;
@@ -70,6 +71,33 @@ namespace KeepAliveHD.Forms
 
         private const int OnlineStatusCheckIntervalMs = 30000;
 
+        private const int ReadCandidateMaxCount = 64;
+
+        private const int ReadCandidateMaxDirectories = 128;
+
+        private const int ReadCandidatePerDirectoryCap = 8;
+
+        private static readonly TimeSpan ReadCandidateCacheDuration = TimeSpan.FromMinutes( 10 );
+
+        private static readonly TimeSpan FallbackLogThrottleDuration = TimeSpan.FromMinutes( 10 );
+
+        private readonly ConcurrentDictionary<string, CachedDriveFiles> _readableFileCache =
+            new ConcurrentDictionary<string, CachedDriveFiles>( StringComparer.OrdinalIgnoreCase );
+
+        private readonly ConcurrentDictionary<string, DateTime> _fallbackLogTimestamps =
+            new ConcurrentDictionary<string, DateTime>( StringComparer.OrdinalIgnoreCase );
+
+        private readonly Dictionary<DataGridView, int> _lastGridClientWidths = new Dictionary<DataGridView, int>();
+
+        private bool _connectedGridInitialFitDone = false;
+
+        private sealed class CachedDriveFiles
+        {
+            public DateTime CachedAtUtc { get; set; }
+
+            public List<string> Files { get; set; }
+        }
+
         #endregion
 
         #region Constructors
@@ -86,6 +114,8 @@ namespace KeepAliveHD.Forms
                 ShowInTaskbar = false;
                 WindowState = FormWindowState.Minimized;
             }
+
+            ConfigureDataGridViews();
 
             _countdownTimer.Interval = 1000;
             _countdownTimer.Tick += CountdownTimer_Tick;
@@ -127,6 +157,7 @@ namespace KeepAliveHD.Forms
                 InitialiseTimers( this.WritingEnabled );
 
                 LoadDrives();
+                FitFlexColumnToGrid( dgDrives, DrivesVolumeName );
 
                 tsDrives.Visible = tsConnectedDrives.Visible = true;
 
@@ -292,6 +323,11 @@ namespace KeepAliveHD.Forms
         private void InitialiseTimers( bool enabled, bool runImmediately = true )
         {
             var driveInfoList = Database.DatabaseManager.GetAll();
+            var configuredDrives = new HashSet<string>( driveInfoList.Select( d => d.Drive ), StringComparer.Ordinal );
+            var staleTimerDrives = _timers.Keys.Where( k => !configuredDrives.Contains( k ) ).ToArray();
+
+            if ( staleTimerDrives.Length > 0 )
+                RemoveTimer( staleTimerDrives );
 
             foreach ( var driveInfo in driveInfoList )
             {
@@ -369,14 +405,21 @@ namespace KeepAliveHD.Forms
 
         private async void OnlineStatusTimer_Tick( object sender, EventArgs e )
         {
-            if ( _backgroundWorkPaused || _onlineCheckInProgress || IsDisposed )
+            if ( _backgroundWorkPaused || _onlineCheckInProgress || IsDisposed || !this.WritingEnabled )
                 return;
 
             _onlineCheckInProgress = true;
 
             try
             {
-                var drives = Database.DatabaseManager.GetAll();
+                // Only probe drives that are actively enabled; avoid waking suspended or inactive-paused drives
+                var drives = Database.DatabaseManager.GetAll()
+                    .Where( d => IsDriveOperationEnabled( d ) )
+                    .ToList();
+
+                if ( drives.Count == 0 )
+                    return;
+
                 bool ignoreVolumeNames = AppConfiguration.IgnoreVolumeNames;
                 var driveSnapshots = drives.Select( d => new
                 {
@@ -549,15 +592,66 @@ namespace KeepAliveHD.Forms
             return true;
         }
 
-        private static void ReadRandomSectorFromDrive( string drivePath )
+        private void ReadRandomSectorFromDrive( string drivePath )
         {
-            var candidates = FindReadableFiles( drivePath, maxCandidates: 32, maxDirectoriesToScan: 128 );
+            List<string> candidates = GetOrRefreshReadableFiles( drivePath, forceRefresh: false );
 
             if ( candidates.Count == 0 )
             {
                 LogManager.Write( "Drive '{0}' read skipped: no readable non-empty files found.", drivePath );
                 return;
             }
+
+            if ( TryReadFromCandidates( drivePath, candidates, out Exception lastException ) )
+                return;
+
+            // Cached file list may be stale (deleted/moved files); refresh once before reporting failure
+            _readableFileCache.TryRemove( drivePath, out _ );
+            candidates = GetOrRefreshReadableFiles( drivePath, forceRefresh: true );
+
+            if ( candidates.Count > 0 )
+            {
+                if ( TryReadFromCandidates( drivePath, candidates, out Exception retryException ) )
+                    return;
+
+                if ( retryException != null )
+                    lastException = retryException;
+            }
+
+            if ( lastException != null )
+                throw lastException;
+        }
+
+        private List<string> GetOrRefreshReadableFiles( string drivePath, bool forceRefresh )
+        {
+            DateTime nowUtc = DateTime.UtcNow;
+
+            if ( !forceRefresh
+                 && _readableFileCache.TryGetValue( drivePath, out CachedDriveFiles cached )
+                 && cached.Files != null
+                 && cached.Files.Count > 0
+                 && ( nowUtc - cached.CachedAtUtc ) < ReadCandidateCacheDuration )
+            {
+                return new List<string>( cached.Files );
+            }
+
+            var scanned = FindReadableFiles( drivePath, ReadCandidateMaxCount, ReadCandidateMaxDirectories );
+
+            if ( scanned.Count > 0 )
+            {
+                _readableFileCache[drivePath] = new CachedDriveFiles
+                {
+                    CachedAtUtc = nowUtc,
+                    Files = scanned
+                };
+            }
+
+            return new List<string>( scanned );
+        }
+
+        private bool TryReadFromCandidates( string drivePath, List<string> candidates, out Exception lastException )
+        {
+            lastException = null;
 
             // Shuffle candidates so a single locked file does not block keep-alive reads
             for ( int i = candidates.Count - 1; i > 0; i-- )
@@ -567,25 +661,27 @@ namespace KeepAliveHD.Forms
             }
 
             int sectorSize = Helpers.GetVolumeSectorSize( drivePath );
-            byte[] buffer = new byte[sectorSize];
-            Exception lastException = null;
+            int readSize = sectorSize >= 4096
+                ? sectorSize
+                : ( ( 4096 + sectorSize - 1 ) / sectorSize ) * sectorSize;
 
             foreach ( string fileName in candidates )
             {
                 try
                 {
-                    if ( TryReadUnbufferedSector( fileName, buffer, sectorSize ) )
-                        return;
+                    if ( TryReadUnbufferedSector( fileName, sectorSize, readSize ) )
+                        return true;
                 }
                 catch ( Exception exc ) when ( exc is IOException || exc is UnauthorizedAccessException || exc is NotSupportedException )
                 {
                     lastException = exc;
+                    LogFallbackReadWarning( drivePath, fileName, exc );
 
                     // Fallback for UNC shares or compressed/encrypted files where FILE_FLAG_NO_BUFFERING is unsupported
                     try
                     {
-                        if ( TryReadBufferedFallback( fileName, buffer ) )
-                            return;
+                        if ( TryReadBufferedFallback( fileName, readSize ) )
+                            return true;
                     }
                     catch ( Exception fallbackExc )
                     {
@@ -598,11 +694,28 @@ namespace KeepAliveHD.Forms
                 }
             }
 
-            if ( lastException != null )
-                throw lastException;
+            return false;
         }
 
-        private static bool TryReadUnbufferedSector( string fileName, byte[] buffer, int sectorSize )
+        private void LogFallbackReadWarning( string drivePath, string fileName, Exception exc )
+        {
+            DateTime nowUtc = DateTime.UtcNow;
+
+            if ( _fallbackLogTimestamps.TryGetValue( drivePath, out DateTime lastLoggedUtc )
+                 && ( nowUtc - lastLoggedUtc ) < FallbackLogThrottleDuration )
+            {
+                return;
+            }
+
+            _fallbackLogTimestamps[drivePath] = nowUtc;
+            LogManager.Write(
+                "Drive '{0}' unbuffered read failed for '{1}' ({2}); falling back to buffered read.",
+                drivePath,
+                fileName,
+                exc.Message );
+        }
+
+        private static bool TryReadUnbufferedSector( string fileName, int sectorSize, int readSize )
         {
             using ( var handle = File.OpenHandle(
                 fileName,
@@ -616,16 +729,34 @@ namespace KeepAliveHD.Forms
                 if ( fileLength <= 0 )
                     return false;
 
-                long sectorCount = Math.Max( 1L, fileLength / sectorSize );
-                long randomSector = Random.Shared.NextInt64( sectorCount );
-                long offset = randomSector * sectorSize;
+                long blockCount = Math.Max( 1L, fileLength / readSize );
+                long randomBlock = Random.Shared.NextInt64( blockCount );
+                long offset = randomBlock * readSize;
 
-                return RandomAccess.Read( handle, buffer, offset ) > 0;
+                int alignment = Math.Max( 4096, sectorSize );
+                byte[] rawBuffer = new byte[readSize + alignment];
+                GCHandle pinnedHandle = GCHandle.Alloc( rawBuffer, GCHandleType.Pinned );
+
+                try
+                {
+                    nint baseAddress = pinnedHandle.AddrOfPinnedObject();
+                    int remainder = unchecked( (int)( (nuint)baseAddress % (nuint)alignment ) );
+                    int bufferOffset = remainder == 0 ? 0 : alignment - remainder;
+                    Span<byte> alignedBuffer = new Span<byte>( rawBuffer, bufferOffset, readSize );
+
+                    return RandomAccess.Read( handle, alignedBuffer, offset ) > 0;
+                }
+                finally
+                {
+                    pinnedHandle.Free();
+                }
             }
         }
 
-        private static bool TryReadBufferedFallback( string fileName, byte[] buffer )
+        private static bool TryReadBufferedFallback( string fileName, int readSize )
         {
+            byte[] buffer = new byte[readSize];
+
             using ( var reader = new FileStream(
                 fileName,
                 FileMode.Open,
@@ -645,17 +776,19 @@ namespace KeepAliveHD.Forms
 
         private static List<string> FindReadableFiles( string rootPath, int maxCandidates, int maxDirectoriesToScan )
         {
-            var results = new List<string>( maxCandidates );
+            var largeResults = new List<string>( maxCandidates );
+            var smallResults = new List<string>( maxCandidates );
+            var overflowResults = new List<string>( maxCandidates );
             var fileOptions = new System.IO.EnumerationOptions
             {
                 IgnoreInaccessible = true,
                 AttributesToSkip = FileAttributes.System | FileAttributes.ReparsePoint
             };
 
-            CollectNonEmptyFiles( rootPath, fileOptions, results, maxCandidates );
+            CollectNonEmptyFiles( rootPath, fileOptions, largeResults, smallResults, overflowResults, maxCandidates );
 
-            if ( results.Count > 0 )
-                return results;
+            if ( largeResults.Count >= maxCandidates )
+                return largeResults;
 
             var queue = new Queue<string>();
             var dirOptions = new System.IO.EnumerationOptions
@@ -671,19 +804,19 @@ namespace KeepAliveHD.Forms
             }
             catch
             {
-                return results;
+                return MergeCandidateTiers( largeResults, smallResults, overflowResults, maxCandidates );
             }
 
             int scannedDirs = 0;
 
-            while ( queue.Count > 0 && scannedDirs < maxDirectoriesToScan && results.Count < maxCandidates )
+            while ( queue.Count > 0 && scannedDirs < maxDirectoriesToScan && largeResults.Count < maxCandidates )
             {
                 string currentDir = queue.Dequeue();
                 scannedDirs++;
 
-                CollectNonEmptyFiles( currentDir, fileOptions, results, maxCandidates );
+                CollectNonEmptyFiles( currentDir, fileOptions, largeResults, smallResults, overflowResults, maxCandidates );
 
-                if ( results.Count >= maxCandidates )
+                if ( largeResults.Count >= maxCandidates )
                     break;
 
                 try
@@ -701,11 +834,38 @@ namespace KeepAliveHD.Forms
                 }
             }
 
-            return results;
+            return MergeCandidateTiers( largeResults, smallResults, overflowResults, maxCandidates );
         }
 
-        private static void CollectNonEmptyFiles( string directory, System.IO.EnumerationOptions options, List<string> results, int maxCandidates )
+        private static List<string> MergeCandidateTiers(
+            List<string> largeResults,
+            List<string> smallResults,
+            List<string> overflowResults,
+            int maxCandidates )
         {
+            var merged = new List<string>( Math.Min( maxCandidates, largeResults.Count + smallResults.Count + overflowResults.Count ) );
+            merged.AddRange( largeResults.Take( maxCandidates ) );
+
+            if ( merged.Count < maxCandidates )
+                merged.AddRange( smallResults.Take( maxCandidates - merged.Count ) );
+
+            if ( merged.Count < maxCandidates )
+                merged.AddRange( overflowResults.Take( maxCandidates - merged.Count ) );
+
+            return merged;
+        }
+
+        private static void CollectNonEmptyFiles(
+            string directory,
+            System.IO.EnumerationOptions options,
+            List<string> largeResults,
+            List<string> smallResults,
+            List<string> overflowResults,
+            int maxCandidates )
+        {
+            const long LargeFileThresholdBytes = 65536;
+            int collectedInDir = 0;
+
             try
             {
                 foreach ( string filePath in Directory.EnumerateFiles( directory, "*", options ) )
@@ -713,13 +873,26 @@ namespace KeepAliveHD.Forms
                     try
                     {
                         var info = new System.IO.FileInfo( filePath );
-                        if ( info.Length > 0 )
-                        {
-                            results.Add( filePath );
 
-                            if ( results.Count >= maxCandidates )
-                                return;
+                        if ( info.Length <= 0 )
+                            continue;
+
+                        if ( collectedInDir < ReadCandidatePerDirectoryCap )
+                        {
+                            if ( info.Length >= LargeFileThresholdBytes )
+                                largeResults.Add( filePath );
+                            else
+                                smallResults.Add( filePath );
+
+                            collectedInDir++;
                         }
+                        else if ( overflowResults.Count < maxCandidates )
+                        {
+                            overflowResults.Add( filePath );
+                        }
+
+                        if ( largeResults.Count >= maxCandidates )
+                            return;
                     }
                     catch
                     {
@@ -1000,6 +1173,7 @@ namespace KeepAliveHD.Forms
             {
                 InvokeGUIThread( () =>
                 {
+                    _readableFileCache.Clear();
                     InitialiseTimers( this.WritingEnabled );
                     LoadDrives( SelectedDriveID );
                 } );
@@ -1016,6 +1190,7 @@ namespace KeepAliveHD.Forms
             {
                 InvokeGUIThread( () =>
                 {
+                    _readableFileCache.Clear();
                     InitialiseTimers( this.WritingEnabled );
                     LoadDrives( SelectedDriveID );
                 } );
@@ -1111,6 +1286,12 @@ namespace KeepAliveHD.Forms
                     return;
 
                 dgConnectedDrives.DataSource = Helpers.LINQToDataTable( rows );
+
+                if ( !_connectedGridInitialFitDone )
+                {
+                    FitFlexColumnToGrid( dgConnectedDrives, InfoVolumeName );
+                    _connectedGridInitialFitDone = true;
+                }
             }
             catch ( Exception exc )
             {
@@ -1389,13 +1570,120 @@ namespace KeepAliveHD.Forms
         private void ApplyCountdownTimerVisibility()
         {
             bool visible = chkShowCountdownTimer.Checked;
+            bool visibilityChanged = DrivesNextRunText.Visible != visible;
 
             DrivesNextRunText.Visible = visible;
 
             _countdownTimer.Enabled = visible;
 
+            if ( visibilityChanged )
+                FitFlexColumnToGrid( dgDrives, DrivesVolumeName );
+
             if ( visible )
                 RefreshDriveCountdowns();
+        }
+
+        private void ConfigureDataGridViews()
+        {
+            ConfigureGridColumns(
+                dgDrives,
+                DrivesVolumeName,
+                ( DrivesLetter, 75, 55 ),
+                ( DrivesVolumeName, 150, 80 ),
+                ( DrivesWriteTimeText, 120, 75 ),
+                ( DrivesNextRunText, 80, 65 ),
+                ( DriveStatusText, 90, 70 ) );
+
+            ConfigureGridColumns(
+                dgConnectedDrives,
+                InfoVolumeName,
+                ( InfoDrive, 65, 50 ),
+                ( InfoVolumeName, 215, 80 ),
+                ( InfoTotalSize, 80, 60 ),
+                ( InfoFreeSpace, 80, 60 ),
+                ( InfoType, 75, 55 ) );
+        }
+
+        private void ConfigureGridColumns(
+            DataGridView grid,
+            DataGridViewColumn flexColumn,
+            params (DataGridViewColumn Column, int Width, int MinWidth)[] columnSpecs )
+        {
+            if ( grid == null )
+                return;
+
+            // Enable DoubleBuffered via reflection to eliminate 1s countdown cell flicker
+            typeof( DataGridView )
+                .GetProperty( "DoubleBuffered", BindingFlags.Instance | BindingFlags.NonPublic )
+                ?.SetValue( grid, true, null );
+
+            grid.ScrollBars = ScrollBars.Both;
+            grid.AllowUserToResizeColumns = true;
+
+            foreach ( var spec in columnSpecs )
+            {
+                spec.Column.AutoSizeMode = DataGridViewAutoSizeColumnMode.None;
+                spec.Column.Resizable = DataGridViewTriState.True;
+                spec.Column.MinimumWidth = spec.MinWidth;
+                spec.Column.Width = spec.Width;
+            }
+
+            _lastGridClientWidths[grid] = grid.ClientSize.Width;
+
+            grid.SizeChanged += ( s, e ) =>
+            {
+                int previousWidth = _lastGridClientWidths.TryGetValue( grid, out int storedWidth )
+                    ? storedWidth
+                    : grid.ClientSize.Width;
+                int currentWidth = grid.ClientSize.Width;
+                _lastGridClientWidths[grid] = currentWidth;
+
+                int delta = currentWidth - previousWidth;
+
+                if ( delta == 0 || flexColumn == null || !flexColumn.Visible )
+                    return;
+
+                int totalVisibleWidthBefore = GetVisibleColumnsTotalWidth( grid );
+
+                if ( totalVisibleWidthBefore <= previousWidth + 4 || delta > 0 )
+                {
+                    int targetTotal = Math.Max( 0, currentWidth - 2 );
+                    int otherColumnsWidth = GetVisibleColumnsTotalWidth( grid ) - flexColumn.Width;
+                    int desiredFlexWidth = targetTotal - otherColumnsWidth;
+
+                    if ( delta < 0 )
+                        flexColumn.Width = Math.Max( flexColumn.MinimumWidth, Math.Min( flexColumn.Width, desiredFlexWidth ) );
+                    else if ( desiredFlexWidth > flexColumn.Width )
+                        flexColumn.Width = desiredFlexWidth;
+                }
+            };
+        }
+
+        private static void FitFlexColumnToGrid( DataGridView grid, DataGridViewColumn flexColumn )
+        {
+            if ( grid == null || flexColumn == null || !flexColumn.Visible )
+                return;
+
+            int availableWidth = grid.ClientSize.Width - 2;
+
+            if ( availableWidth <= 0 )
+                return;
+
+            int otherColumnsWidth = GetVisibleColumnsTotalWidth( grid ) - flexColumn.Width;
+            flexColumn.Width = Math.Max( flexColumn.MinimumWidth, availableWidth - otherColumnsWidth );
+        }
+
+        private static int GetVisibleColumnsTotalWidth( DataGridView grid )
+        {
+            int total = 0;
+
+            foreach ( DataGridViewColumn col in grid.Columns )
+            {
+                if ( col.Visible )
+                    total += col.Width;
+            }
+
+            return total;
         }
 
         private void ScheduleNextRun( Timer timer, Database.DriveInfo driveInfo )
@@ -1587,6 +1875,7 @@ namespace KeepAliveHD.Forms
                     {
                         if ( form.ShowDialog() == DialogResult.OK )
                         {
+                            _readableFileCache.Clear();
                             InitialiseTimers( this.WritingEnabled );
                             LoadDrives( form.DriveInfoID );
                         }
@@ -1619,6 +1908,9 @@ namespace KeepAliveHD.Forms
 
                         if ( Database.DatabaseManager.Delete( driveIDs.ToArray() ) )
                         {
+                            foreach ( string driveName in driveNames )
+                                _readableFileCache.TryRemove( Helpers.NormalizeDrivePath( driveName ), out _ );
+
                             RemoveTimer( driveNames.ToArray() );
                             InitialiseTimers( this.WritingEnabled );
                             LoadDrives();
